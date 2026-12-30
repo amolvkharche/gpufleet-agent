@@ -1,0 +1,5 @@
+apiVersion: v2
+name: agent
+version: 0.2.1
+appVersion: "0.2.1"
+description: Privacy-first GPU summary collector for gpufleet.cloud

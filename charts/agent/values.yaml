@@ -1,0 +1,33 @@
+image: gpufleet-agent:0.2.1
+existingSecret: gpufleet-credentials
+prometheus:
+  url: ""
+backend:
+  endpoint: ""
+networkPolicy:
+  enabled: true
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+    # Use explicitly approved CIDRs for NodeLocal DNS, if required.
+    cidrs: []
+  prometheus:
+    namespace: monitoring
+    podLabels:
+      app.kubernetes.io/name: prometheus
+    port: 9090
+    # Optional additional approved monitoring endpoint addresses.
+    cidrs: []
+  backend:
+    # REQUIRED: approved ingestion endpoint or egress proxy CIDRs.
+    # Use /32 or /128 when possible; do not use a broad Internet range.
+    cidrs: []
+    port: 443
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

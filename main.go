@@ -1,0 +1,342 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const window = 5 * time.Minute
+const responseLimit = 2 << 20
+const keyPath = "/var/run/gpufleet/credentials/access-key"
+
+type summary struct {
+	Model  string  `json:"model"`
+	Metric string  `json:"metric"`
+	Value  float64 `json:"value"`
+}
+type batch struct {
+	Schema      string           `json:"schema_version"`
+	ID          string           `json:"batch_id"`
+	Start       time.Time        `json:"window_start"`
+	End         time.Time        `json:"window_end"`
+	Metrics     []summary        `json:"metrics"`
+	Requested   map[string]int64 `json:"scheduled_container_gpu_requests,omitempty"`
+	Allocatable map[string]int64 `json:"allocatable_logical_resources,omitempty"`
+	Errors      []string         `json:"unavailable_sources,omitempty"`
+}
+type row struct {
+	Metric map[string]string
+	Value  []json.RawMessage
+}
+type queryResponse struct {
+	Status string
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []row
+	}
+}
+
+func newClient() *http.Client {
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			MaxIdleConns:    4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second,
+			MaxConnsPerHost:        2,
+			MaxResponseHeaderBytes: 32 << 10,
+			// Do not inherit proxy settings or forward credentials through redirects.
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+var client = newClient()
+
+func endpoint(raw string, secure bool) (*url.URL, error) {
+	u, e := url.Parse(raw)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Scheme != "https" && (secure || u.Scheme != "http")) {
+		return nil, errors.New("invalid endpoint configuration")
+	}
+	return u, nil
+}
+
+// Secrets are read from the projected volume each batch, allowing rotation.
+func readKey(path string) (string, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return "", errors.New("access key unavailable")
+	}
+	defer f.Close()
+	data, e := io.ReadAll(io.LimitReader(f, 4097))
+	if e != nil || len(data) > 4096 {
+		return "", errors.New("invalid access key")
+	}
+	key := strings.TrimSpace(string(data))
+	if len(key) == 0 {
+		return "", errors.New("invalid access key")
+	}
+	for _, c := range key {
+		if c < 33 || c > 126 {
+			return "", errors.New("invalid access key")
+		}
+	}
+	return key, nil
+}
+
+func query(ctx context.Context, c *http.Client, base, q string, end time.Time) ([]row, error) {
+	u, e := endpoint(base, false)
+	if e != nil {
+		return nil, e
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/query"
+	u.RawPath = ""
+	u.RawQuery = url.Values{"query": {q}, "time": {strconv.FormatInt(end.Unix(), 10)}}.Encode()
+	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if e != nil {
+		return nil, errors.New("query request failed")
+	}
+	r, e := c.Do(req)
+	if e != nil {
+		return nil, errors.New("metrics connection failed")
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return nil, fmt.Errorf("metrics HTTP %d", r.StatusCode)
+	}
+	data, e := io.ReadAll(io.LimitReader(r.Body, responseLimit+1))
+	if e != nil || len(data) > responseLimit {
+		return nil, errors.New("metrics response too large or unreadable")
+	}
+	var result queryResponse
+	if json.Unmarshal(data, &result) != nil || result.Status != "success" || result.Data.ResultType != "vector" || len(result.Data.Result) > 2048 {
+		return nil, errors.New("invalid metrics response")
+	}
+	return result.Data.Result, nil
+}
+
+func number(r row, end time.Time) (float64, bool) {
+	if len(r.Value) != 2 {
+		return 0, false
+	}
+	var timestamp *float64
+	var value string
+	if json.Unmarshal(r.Value[0], &timestamp) != nil || json.Unmarshal(r.Value[1], &value) != nil {
+		return 0, false
+	}
+	// Instant query results should have the requested evaluation timestamp.
+	if timestamp == nil || math.Abs(*timestamp-float64(end.Unix())) > 1 {
+		return 0, false
+	}
+	v, e := strconv.ParseFloat(value, 64)
+	return v, e == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+// Map only recognized model labels to a fixed vocabulary; never export arbitrary label strings.
+var modelPattern = regexp.MustCompile(`(?i)^(?:(?:NVIDIA|Tesla|GRID)[ -]+)?(A100|A30|A10G|A10|A40|H100|H200|H800|B100|B200|B300|L40S|L40|L4|T4|V100|RTX PRO 6000|RTX 4090|RTX 5090)(?:[ -](?:SXM[23456]?|PCI[Ee]|HBM3[Ee]?|NVL|[0-9]{2,3}GB|Blackwell|Server Edition))*$`)
+
+func modelName(raw string) string {
+	m := modelPattern.FindStringSubmatch(strings.ReplaceAll(strings.TrimSpace(raw), "_", " "))
+	if len(m) == 0 {
+		return "unknown"
+	}
+	return strings.ToUpper(m[1])
+}
+
+var migPattern = regexp.MustCompile(`^nvidia_com_mig_([1-9][0-9]?)g_([1-9][0-9]{0,2})gb(_(?:me|gfx))?(_shared)?$`)
+
+func resourceName(s string) string {
+	switch s {
+	case "nvidia_com_gpu", "nvidia.com/gpu":
+		return "nvidia.com/gpu"
+	case "nvidia_com_gpu_shared", "nvidia.com/gpu.shared":
+		return "nvidia.com/gpu.shared"
+	}
+	// kube-state-metrics normalizes extended-resource labels.
+	m := migPattern.FindStringSubmatch(s)
+	if len(m) == 0 {
+		return ""
+	}
+	suffix := strings.ReplaceAll(m[3], "_", "+")
+	if m[4] != "" {
+		suffix += ".shared"
+	}
+	return "nvidia.com/mig-" + m[1] + "g." + m[2] + "gb" + suffix
+}
+
+const gpuSelector = `resource=~"nvidia_com_(gpu(_shared)?|mig_.*)"`
+const allocExpr = `sum by(resource)(max by(node,resource)(kube_node_status_allocatable{` + gpuSelector + `} and (timestamp(kube_node_status_allocatable{` + gpuSelector + `}) > time()-120)))`
+const requestExpr = `sum by(resource)(max by(namespace,pod,uid,container,node,resource)(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""} and (timestamp(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""}) > time()-120)) and on(namespace,pod,uid) (max by(namespace,pod,uid)(kube_pod_status_phase{phase=~"Pending|Running|Unknown"} and (timestamp(kube_pod_status_phase{phase=~"Pending|Running|Unknown"}) > time()-120)) == 1))`
+
+func inventory(ctx context.Context, c *http.Client, p, expr string, end time.Time) (map[string]int64, error) {
+	rows, e := query(ctx, c, p, expr, end)
+	if e != nil {
+		return nil, e
+	}
+	out := map[string]int64{}
+	for _, r := range rows {
+		name := resourceName(r.Metric["resource"])
+		v, ok := number(r, end)
+		if name == "" || !ok || v > 1e9 || math.Trunc(v) != v {
+			continue
+		}
+		if _, exists := out[name]; exists {
+			return nil, errors.New("ambiguous resource result")
+		}
+		out[name] = int64(v)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no resource samples")
+	}
+	return out, nil
+}
+
+func collect(ctx context.Context, c *http.Client, p string, end time.Time) (batch, error) {
+	id := make([]byte, 16)
+	if _, e := rand.Read(id); e != nil {
+		return batch{}, e
+	}
+	b := batch{Schema: "1", ID: hex.EncodeToString(id), Start: end.Add(-window), End: end, Metrics: []summary{}}
+	for _, q := range queries {
+		rows, e := query(ctx, c, p, q.expr, end)
+		if e != nil {
+			b.Errors = append(b.Errors, q.name)
+			continue
+		}
+		// Do not merge distinct model variants into an unweighted mean.
+		seen := map[string]int{}
+		for _, r := range rows {
+			seen[modelName(r.Metric["modelName"])]++
+		}
+		good := 0
+		for _, r := range rows {
+			m := modelName(r.Metric["modelName"])
+			v, ok := number(r, end)
+			if !ok || v > q.max || seen[m] != 1 {
+				continue
+			}
+			b.Metrics = append(b.Metrics, summary{Model: m, Metric: q.name, Value: v})
+			good++
+		}
+		if good == 0 || good < len(rows) {
+			b.Errors = append(b.Errors, q.name)
+		}
+	}
+	// Flag a partial model response as incomplete without inventing a zero.
+	// Models absent from every DCGM query cannot be inferred from KSM.
+	models := map[string]bool{}
+	received := map[string]int{}
+	for _, m := range b.Metrics {
+		models[m.Model] = true
+		received[m.Metric]++
+	}
+	for _, q := range queries {
+		if received[q.name] < len(models) && !slices.Contains(b.Errors, q.name) {
+			b.Errors = append(b.Errors, q.name)
+		}
+	}
+	var e error
+	b.Allocatable, e = inventory(ctx, c, p, allocExpr, end)
+	if e != nil {
+		b.Errors = append(b.Errors, "allocatable_logical_resources")
+	}
+	b.Requested, e = inventory(ctx, c, p, requestExpr, end)
+	if e != nil {
+		b.Errors = append(b.Errors, "scheduled_container_gpu_requests")
+	}
+	return b, nil
+}
+
+func send(ctx context.Context, c *http.Client, raw, key string, b batch) error {
+	u, e := endpoint(raw, true)
+	if e != nil {
+		return e
+	}
+	data, e := json.Marshal(b)
+	if e != nil {
+		return errors.New("payload encoding failed")
+	}
+	for i := 0; i < 3; i++ {
+		req, e := http.NewRequestWithContext(ctx, "POST", u.String(), bytes.NewReader(data))
+		if e != nil {
+			return errors.New("delivery request failed")
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		r, e := c.Do(req)
+		if e == nil {
+			r.Body.Close()
+			if r.StatusCode >= 200 && r.StatusCode < 300 {
+				return nil
+			}
+			if r.StatusCode < 500 && r.StatusCode != 429 {
+				return fmt.Errorf("delivery HTTP %d", r.StatusCode)
+			}
+		}
+		if i < 2 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(1<<i) * time.Second):
+			}
+		}
+	}
+	return errors.New("delivery failed")
+}
+
+func main() {
+	p := os.Getenv("PROMETHEUS_URL")
+	backend := os.Getenv("BACKEND_ENDPOINT")
+	if _, e := endpoint(p, false); e != nil {
+		slog.Error("invalid Prometheus configuration")
+		os.Exit(1)
+	}
+	if _, e := endpoint(backend, true); e != nil {
+		slog.Error("invalid backend configuration")
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	for {
+		// Take a completed window after each boundary. Skip missed windows instead of accumulating data.
+		end := time.Now().UTC().Truncate(window).Add(window)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Until(end)):
+		}
+		key, e := readKey(keyPath)
+		if e != nil {
+			slog.Warn("access key unavailable or invalid")
+			continue
+		}
+		b, e := collect(ctx, client, p, end)
+		if e != nil {
+			slog.Warn("collection failed")
+			continue
+		}
+		if e = send(ctx, client, backend, key, b); e != nil {
+			slog.Warn("summary delivery failed", "status", e.Error())
+		} else {
+			slog.Info("summary delivered", "batch_id", b.ID)
+		}
+	}
+}

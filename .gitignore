@@ -1,0 +1,5 @@
+/agent
+/gpufleet-agent
+*.exe
+*.log
+customer-values.yaml

@@ -1,0 +1,56 @@
+name: Build and security checks
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "23 3 * * 1"
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install checksum-verified promtool for DCGM query tests
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=prometheus-3.5.0.linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 "https://github.com/prometheus/prometheus/releases/download/v3.5.0/$archive" -o "$archive"
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  $archive" | sha256sum -c -
+          tar -xzf "$archive" prometheus-3.5.0.linux-amd64/promtool
+          echo "$RUNNER_TEMP/prometheus-3.5.0.linux-amd64" >> "$GITHUB_PATH"
+      - name: Go checks
+        run: |
+          test -z "$(gofmt -l *.go)"
+          promtool --version
+          go test -race -count=1 ./...
+          go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/agent-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/agent-arm64 .
+      - name: Go vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.19.5
+      - run: bash tests/chart-security.sh
+      - name: Render chart for scanning
+        run: |
+          mkdir -p /tmp/agent-manifests
+          helm template gpufleet-agent charts/agent -n gpufleet-system --set prometheus.url=http://prometheus.monitoring.svc:9090 --set backend.endpoint=https://example.invalid/ingest --set 'networkPolicy.backend.cidrs[0]=192.0.2.10/32' > /tmp/agent-manifests/agent.yaml
+      - name: Scan repository for secrets
+        run: docker run --rm -v "$PWD:/scan:ro" aquasec/trivy:0.77.0 fs --scanners secret --exit-code 1 /scan
+      - name: Scan rendered Kubernetes configuration
+        run: docker run --rm -v /tmp/agent-manifests:/scan:ro aquasec/trivy:0.77.0 config --severity HIGH,CRITICAL --exit-code 1 /scan
+      - name: Build and scan image
+        run: |
+          docker build --pull -t gpufleet-agent:test .
+          docker save gpufleet-agent:test -o /tmp/agent-image.tar
+          docker run --rm -v /tmp/agent-image.tar:/scan/image.tar:ro aquasec/trivy:0.77.0 image --input /scan/image.tar --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1
