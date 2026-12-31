@@ -1,6 +1,6 @@
 # Security policy
 
-gpufleet-agent is a lightweight, outbound-only GPU FinOps summary collector for gpufleet.cloud. This is a pre-production release. Report suspected vulnerabilities through the repository owner’s private reporting channel when the repository is published. Do not post credentials or customer data in public issues.
+gpufleet-agent is a lightweight, outbound-only GPU FinOps summary collector for gpufleet.cloud. The agent is under development. Report suspected vulnerabilities through the repository owner’s private reporting channel when the repository is published. Do not post credentials or customer data in public issues.
 
 ## Security boundaries
 
@@ -13,13 +13,9 @@ gpufleet-agent is a lightweight, outbound-only GPU FinOps summary collector for 
 - Both modes use the same aggregate schema. DCGM UUIDs are used only in memory to deduplicate devices. Coverage fields contain per-model counts. Credentials, UUIDs, raw workload labels, endpoints, raw time series and Prometheus warnings stay out of summaries and agent logs. Numeric summaries and normalized model/resource names can still be sensitive.
 - Response limits, deadlines, no redirects and bounded retries reduce resource exhaustion risk; the agent cannot guarantee complete prevention of denial of service or covert channels.
 
-## NetworkPolicy and upgrades
+## Network access
 
-**Starting with v0.2.3, `networkPolicy.enabled` defaults to `false`.** The chart applies no ingress or egress restrictions by default. An upgrade using the new defaults can remove an existing chart-managed policy. To preserve it, explicitly set `networkPolicy.enabled: true` before upgrading and keep approved backend CIDRs in connected mode. Otherwise verify equivalent customer-managed controls.
-
-With the policy enabled, the chart denies ingress and allows egress to selected DNS and Prometheus destinations. Connected mode additionally requires `networkPolicy.backend.cidrs` and allows the configured ingestion port to those addresses. Dry-run never adds this rule. Keep CIDRs narrow and current. A customer-approved TLS ingestion gateway can provide a stable address. A generic HTTP CONNECT proxy is unsupported.
-
-Enforcement requires a compatible CNI. Other additive policies and some node-local traffic can weaken isolation. Verify the effective rules for the agent Pod, including DNS and service address translation.
+The agent needs no inbound connections. Allow outbound access to DNS and Prometheus, plus the HTTPS ingestion endpoint in connected mode.
 
 ## Release controls
 

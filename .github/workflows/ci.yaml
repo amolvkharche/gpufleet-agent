@@ -43,7 +43,7 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.5
-      - name: Verify connected and dry-run charts with and without NetworkPolicy
+      - name: Verify chart security in connected and dry-run modes
         env:
           MANIFEST_DIR: /tmp/agent-manifests
         run: |

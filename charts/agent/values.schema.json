@@ -4,8 +4,7 @@
   "required": [
     "image",
     "dryRun",
-    "prometheus",
-    "networkPolicy"
+    "prometheus"
   ],
   "properties": {
     "image": {
@@ -35,99 +34,6 @@
           "type": "string"
         }
       }
-    },
-    "networkPolicy": {
-      "type": "object",
-      "required": [
-        "enabled",
-        "dns",
-        "prometheus"
-      ],
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        },
-        "dns": {
-          "type": "object",
-          "required": [
-            "namespace",
-            "podLabels",
-            "cidrs"
-          ],
-          "properties": {
-            "namespace": {
-              "type": "string",
-              "minLength": 1
-            },
-            "podLabels": {
-              "type": "object",
-              "minProperties": 1,
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "cidrs": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
-              }
-            }
-          }
-        },
-        "prometheus": {
-          "type": "object",
-          "required": [
-            "namespace",
-            "podLabels",
-            "cidrs",
-            "port"
-          ],
-          "properties": {
-            "namespace": {
-              "type": "string",
-              "minLength": 1
-            },
-            "podLabels": {
-              "type": "object",
-              "minProperties": 1,
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "cidrs": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
-              }
-            },
-            "port": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 65535
-            }
-          }
-        },
-        "backend": {
-          "type": "object",
-          "properties": {
-            "cidrs": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
-              }
-            },
-            "port": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 65535
-            }
-          }
-        }
-      }
     }
   },
   "if": {
@@ -143,20 +49,6 @@
           "endpoint": {
             "description": "Supply an HTTPS endpoint for connected mode. The template rejects the empty placeholder at install time.",
             "pattern": "^($|https://.+)"
-          }
-        }
-      },
-      "networkPolicy": {
-        "if": {
-          "properties": { "enabled": { "const": true } }
-        },
-        "then": {
-          "required": ["backend"],
-          "properties": {
-            "backend": {
-              "required": ["cidrs", "port"],
-              "properties": { "cidrs": { "minItems": 1 } }
-            }
           }
         }
       }
