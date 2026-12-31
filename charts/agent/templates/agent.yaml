@@ -45,14 +45,19 @@ spec:
         env:
         - name: PROMETHEUS_URL
           value: {{ required "prometheus.url is required" .Values.prometheus.url | quote }}
+        - name: DRY_RUN
+          value: {{ .Values.dryRun | quote }}
+        {{- if not .Values.dryRun }}
         - name: BACKEND_ENDPOINT
           value: {{ required "backend.endpoint is required" .Values.backend.endpoint | quote }}
         volumeMounts:
         - name: credentials
           mountPath: /var/run/gpufleet/credentials
           readOnly: true
+        {{- end }}
         resources:
           {{- toYaml .Values.resources | nindent 10 }}
+      {{- if not .Values.dryRun }}
       volumes:
       - name: credentials
         secret:
@@ -61,3 +66,4 @@ spec:
           items:
           - key: access-key
             path: access-key
+      {{- end }}

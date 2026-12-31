@@ -1,9 +1,13 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $p := .Values.networkPolicy }}
+{{- $cidrs := concat $p.dns.cidrs $p.prometheus.cidrs }}
+{{- if not .Values.dryRun }}
 {{- if not $p.backend.cidrs }}
-{{- fail "networkPolicy.backend.cidrs must contain explicitly approved ingestion IP CIDRs (or disable policy only when customer-managed restrictions are in place)" }}
+{{- fail "networkPolicy.backend.cidrs must contain explicitly approved ingestion IP CIDRs in connected mode" }}
 {{- end }}
-{{- range concat $p.backend.cidrs $p.dns.cidrs $p.prometheus.cidrs }}
+{{- $cidrs = concat $cidrs $p.backend.cidrs }}
+{{- end }}
+{{- range $cidrs }}
 {{- if regexMatch "/0+$" . }}
 {{- fail "Unrestricted /0 egress CIDRs are not allowed" }}
 {{- end }}
@@ -51,6 +55,7 @@ spec:
     ports:
     - protocol: TCP
       port: {{ $p.prometheus.port }}
+  {{- if not .Values.dryRun }}
   - to:
     {{- range $p.backend.cidrs }}
     - ipBlock:
@@ -59,4 +64,5 @@ spec:
     ports:
     - protocol: TCP
       port: {{ $p.backend.port }}
+  {{- end }}
 {{- end }}

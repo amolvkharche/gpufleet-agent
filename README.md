@@ -1,6 +1,13 @@
-# gpufleet-agent v0.2.2
+# gpufleet-agent v0.2.3
 
-Open-source, privacy-first GPU FinOps agent for **gpufleet.cloud**. A single Go Deployment queries existing Prometheus, DCGM Exporter and kube-state-metrics. Five-minute model-level metrics and logical GPU request/capacity summaries go to a configurable HTTPS API. Raw time series remain in the customer environment.
+Open-source GPU FinOps agent for **gpufleet.cloud**. A single Go Deployment queries your existing Prometheus for DCGM Exporter and kube-state-metrics data. It summarizes GPU metrics by model and counts logical GPU requests and capacity. Raw time series stay in your environment.
+
+| Helm value | First collection | Output |
+|---|---|---|
+| `dryRun: false` (default) | Next five-minute UTC boundary | Authenticated POST to your HTTPS backend every five minutes |
+| `dryRun: true` | Immediately at startup | One JSON summary on stdout, then another every five minutes |
+
+**Upgrading to v0.2.3?** NetworkPolicy is now disabled by default. Set `networkPolicy.enabled: true` explicitly to keep the chart's restrictions. See [upgrade instructions](#upgrading-to-v023).
 
 ## Architecture
 
@@ -10,9 +17,10 @@ flowchart TD
         DCGM["DCGM Exporter"] --> P["Existing Prometheus"]
         KSM["kube-state-metrics"] --> P
         P --> A["gpufleet-agent"]
-        K["Existing access-key Secret"] --> A
+        K["Existing access-key Secret"] -->|connected only| A
+        A -->|dry-run only| L["Container stdout"]
     end
-    A -->|HTTPS summaries| API["gpufleet.cloud ingestion API (future)"]
+    A -->|connected HTTPS summaries| API["Configured ingestion API"]
 ```
 
 Zero Kubernetes RBAC permissions and no ServiceAccount token. No host privileges, local database, listener, or extra monitoring stack. See [SECURITY.md](SECURITY.md) and [API contract](docs/api-contract.md).
@@ -72,13 +80,29 @@ Coverage cannot reveal devices absent from every query or gaps between scrapes. 
 
 ## Container releases
 
-Pushing a new `vMAJOR.MINOR.PATCH` tag runs the [release workflow](.github/workflows/release.yaml). It builds `linux/amd64` and `linux/arm64` images and scans both with Trivy for HIGH and CRITICAL vulnerabilities and secrets. Only after both scans pass does it publish a single multi-platform image to GHCR. For example, `v0.2.2` maps to `ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2`.
+Pushing a new `vMAJOR.MINOR.PATCH` tag runs the [release workflow](.github/workflows/release.yaml). It builds `linux/amd64` and `linux/arm64` images and scans both with Trivy for HIGH and CRITICAL vulnerabilities and secrets. Only after both scans pass does it publish a single multi-platform image to GHCR. For example, `v0.2.3` maps to `ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.3`.
 
 ## Local installation
 
-Prerequisites: the customer has a single-cluster Prometheus-compatible query endpoint containing DCGM and kube-state-metrics, a valid TLS ingestion endpoint, and a CNI enforcing NetworkPolicy. The cloud API and hosted Helm repo are not yet available.
+Both modes need a Prometheus-compatible query endpoint scoped to one cluster. Adjust the example URL for your cluster. If the image is unpublished or inaccessible, override `image` with an accessible build of v0.2.3. The hosted API and Helm repository are not yet available.
 
-Create the namespace and provision the cluster-specific access key through a secure mechanism, e.g. an existing secret manager or a protected file (do not embed it on the command line).
+### Try dry-run mode
+
+```sh
+helm upgrade --install gpufleet-agent ./charts/agent \
+  --namespace gpufleet-system --create-namespace \
+  --set dryRun=true \
+  --set prometheus.url=http://prometheus.monitoring.svc:9090
+kubectl -n gpufleet-system logs -f deployment/gpufleet-agent
+```
+
+`dryRun` runs the agent in the cluster. Helm's separate `--dry-run` flag only previews an installation. The agent queries Prometheus for the preceding five minutes and prints the same [schema 1 summary](docs/api-contract.md) used for delivery, including coverage and unavailable sources. Check those fields if metrics are missing. Operational messages go to stderr, which Kubernetes logs may display alongside stdout.
+
+The chart omits the Secret volume, mount and backend endpoint. The agent reads no key and sends no summaries to a backend. It still needs network access to Prometheus and usually DNS. Review log forwarding and retention because the summaries can reveal fleet size and usage.
+
+### Connected mode
+
+Provision a cluster-specific access key through an existing secret manager or a protected file. Keep the key out of Helm values and shell arguments. Skip namespace creation if it already exists.
 
 ```sh
 kubectl create namespace gpufleet-system
@@ -86,16 +110,17 @@ kubectl -n gpufleet-system create secret generic gpufleet-credentials \
   --from-file=access-key=/secure/path/cluster-access-key
 ```
 
-Set the configuration in a local values file. If the release is unpublished or your cluster cannot pull the default GHCR image, override `image` with a build in an accessible registry. Replace the example URL and IP address, and adjust Prometheus and DNS pod selectors for your CNI and cluster. The example address is documentation-only and cannot reach a real backend.
+Save the configuration in `customer-values.yaml`. Replace the backend URL with your HTTPS ingestion endpoint. This example opts into the chart's NetworkPolicy. Replace the documentation-only IP address and adjust DNS and Prometheus selectors for your cluster.
 
 ```yaml
-image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2
+dryRun: false
 existingSecret: gpufleet-credentials
 prometheus:
   url: http://prometheus.monitoring.svc:9090
 backend:
   endpoint: https://YOUR_BACKEND/ingest
 networkPolicy:
+  enabled: true
   backend:
     cidrs: ["192.0.2.10/32"]
 ```
@@ -107,13 +132,19 @@ kubectl -n gpufleet-system get pods
 kubectl -n gpufleet-system logs deployment/gpufleet-agent
 ```
 
-The agent reads the key again each window; Kubernetes volume update propagation can take time. Rotate and revoke via the future backend; use a Deployment restart if immediate file refresh is required. Never grant the agent API access to rotate its own key.
+The agent reads the key again each window. Kubernetes volume updates can take time. Rotate and revoke keys through the backend and restart the Deployment if immediate refresh is required. Never grant the agent API access to rotate its own key.
 
-The chart denies inbound traffic and permits only explicitly selected DNS and Prometheus pods/ports and configured backend CIDRs/port. NodeLocal DNS, service IP translation and external Prometheus may require additional explicit CIDRs/port changes. Do not disable the policy unless equivalent customer-owned restrictions are enforced. TLS is enforced for ingestion; the metrics endpoint may use HTTP within a trusted network, or HTTPS with a certificate trusted by the image.
+### Optional NetworkPolicy
 
-### Upgrade from v0.2.0 or v0.2.1
+By default the chart creates no NetworkPolicy. Use customer-managed restrictions or enable the chart policy with a compatible CNI. When enabled, it denies ingress and permits DNS and Prometheus egress on the selected pods and ports. NodeLocal DNS, service IP translation and external Prometheus may require additional CIDRs or port changes.
 
-Remove the old `image` override to use the chart default or point it to your own 0.2.2 build. Run the Helm upgrade command above. Verify that DCGM series include `UUID` and any strict schema 1 receiver accepts the two new coverage fields. The Secret, NetworkPolicy, RBAC-free configuration and metric units are unchanged.
+Connected mode also permits the configured backend port and requires approved `networkPolicy.backend.cidrs` when the policy is enabled. Dry-run omits that rule even if backend CIDRs are configured. Both modes reject unrestricted `/0` ranges in active rules.
+
+### Upgrading to v0.2.3
+
+**The NetworkPolicy default changed from enabled to disabled.** An upgrade that takes the new defaults can remove the chart-managed policy. Before upgrading, set `networkPolicy.enabled: true` in your values to preserve it and retain the approved backend CIDRs for connected mode. Setting CIDRs alone no longer enables the policy. If using your own network controls, verify they are in place first.
+
+Remove old `image` overrides or point them to v0.2.3. Review the rendered Deployment and NetworkPolicy with `helm template` using your release values, then run the upgrade command above. When upgrading from v0.2.0 or v0.2.1, also verify DCGM series include `UUID` and strict schema 1 receivers accept the two coverage fields added in v0.2.2.
 
 ### Upgrade from v0.1.0
 
@@ -125,7 +156,7 @@ Use Helm upgrade with the new chart, values and image. The original Deployment s
 - Model variants with the same family are combined. Unrecognized families become `unknown`. A UUID with conflicting normalized models counts once under `unknown`, with all readings withheld.
 - The agent rejects query responses with warnings or a partial-result flag. Each response is limited to 2 MiB and 2,048 rows. DCGM rows are now per UUID and raw model, so large fleets can reach this limit sooner.
 - Kubernetes snapshots also require samples less than 120 seconds old. Empty request results can mean zero requests or missing data, so they remain unknown.
-- The agent drops failed batches after at most three delivery attempts (401/403 are not retried within the batch). It checks credentials again at the next window. No persistent queue or backfill.
+- Connected mode drops failed batches after at most three delivery attempts (401/403 are not retried within the batch). It checks credentials again at the next window. No persistent queue or backfill.
 - Resource requests/limits are targets only. The code bounds response sizes and uses sequential requests, but large deployments need memory and load measurements.
 - This version has no health listener or probes to minimize network surface. Process failure is restarted by Kubernetes. Production readiness requires real-cluster testing, CI scans, a signed image and an independent review.
 - No SaaS backend, customer portal, pricing, cost or recommendation engine is included.
@@ -134,13 +165,14 @@ Use Helm upgrade with the new chart, values and image. The original Deployment s
 
 ```sh
 promtool --version  # CI uses 3.5.0. PromQL tests skip locally if missing.
+go test -count=1 ./...
 go test -race -count=1 ./...
 go test -tags integration -run TestLivePrometheus -count=1 .  # optional local prometheus binary
 go vet ./...
 go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 govulncheck ./...
 bash tests/chart-security.sh
-docker build -t gpufleet-agent:0.2.2 .
+docker build -t gpufleet-agent:0.2.3 .
 ```
 
 Apache 2.0 licensed. No external Go runtime dependencies.

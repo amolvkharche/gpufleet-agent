@@ -6,13 +6,20 @@ gpufleet-agent is a lightweight, outbound-only GPU FinOps summary collector for 
 
 - Zero Kubernetes API permissions: the chart creates a dedicated ServiceAccount with automatic token mounting disabled at both ServiceAccount and Pod levels. No RBAC roles or bindings.
 - Read-only, non-root runtime (UID/GID 65532), seccomp RuntimeDefault, all capabilities dropped, no privilege escalation, no host networking or host mounts.
-- The only mounted credential is the customer-provided cluster access key, projected read-only with mode 0440. It is reread each batch and never sent to Prometheus or included in telemetry. Revoke suspected compromised keys server-side.
-- HTTPS delivery with certificate verification and TLS 1.2 minimum. No HTTP redirects, inherited HTTP proxy, remote commands, listener, or inbound service.
-- Default deny ingress and explicit DNS, monitoring, and ingestion egress. NetworkPolicy requires a compatible CNI; other additive policies and some node-local traffic can weaken isolation. Standard policies use IPs and selectors, not DNS names. Maintain actual endpoint CIDRs or use a dedicated TLS-terminating ingestion gateway approved by the customer. A generic HTTP CONNECT proxy is not supported.
+- Connected mode (`dryRun: false`, the default) projects the customer-provided cluster access key read-only with mode 0440. The agent rereads the key each batch and sends it only in the HTTPS ingestion Authorization header. A compromised process or node could expose the key. Revoke suspected compromised keys server-side.
+- Dry-run (`dryRun: true`) omits the credential volume, mount and backend environment variable. The agent queries Prometheus, skips key reads and backend delivery, and writes aggregate JSON to stdout immediately and every five minutes. Container log collectors may forward this output externally. Check log destinations, access controls and retention before enabling dry-run.
+- HTTPS delivery uses certificate verification and TLS 1.2 minimum. No HTTP redirects, inherited HTTP proxy, remote commands, listener, or inbound service.
 - Metrics are queried through a customer-controlled endpoint. Use a read-only restricted query proxy or isolated Prometheus tenant with just approved metrics; a full Prometheus API exposes more data to a compromised process. The default example uses private HTTP; use HTTPS for untrusted networks. A cluster with multiple tenant/cluster series requires a dedicated scoped endpoint to prevent data mixing.
-- The agent uses DCGM UUIDs only in memory during collection to deduplicate devices. The outbound coverage fields contain per-model counts. Raw UUIDs and Prometheus warnings stay out of logs and payloads.
-- No arbitrary query endpoints, raw time series, logs, environment values, node/pod names, namespace names, UUIDs, or arbitrary label values in telemetry. Numeric summaries and normalized model/resource names can still be sensitive. The access key is available to the agent process by design, and compromise of the process or node can expose it.
+- Both modes use the same aggregate schema. DCGM UUIDs are used only in memory to deduplicate devices. Coverage fields contain per-model counts. Credentials, UUIDs, raw workload labels, endpoints, raw time series and Prometheus warnings stay out of summaries and agent logs. Numeric summaries and normalized model/resource names can still be sensitive.
 - Response limits, deadlines, no redirects and bounded retries reduce resource exhaustion risk; the agent cannot guarantee complete prevention of denial of service or covert channels.
+
+## NetworkPolicy and upgrades
+
+**Starting with v0.2.3, `networkPolicy.enabled` defaults to `false`.** The chart applies no ingress or egress restrictions by default. An upgrade using the new defaults can remove an existing chart-managed policy. To preserve it, explicitly set `networkPolicy.enabled: true` before upgrading and keep approved backend CIDRs in connected mode. Otherwise verify equivalent customer-managed controls.
+
+With the policy enabled, the chart denies ingress and allows egress to selected DNS and Prometheus destinations. Connected mode additionally requires `networkPolicy.backend.cidrs` and allows the configured ingestion port to those addresses. Dry-run never adds this rule. Keep CIDRs narrow and current. A customer-approved TLS ingestion gateway can provide a stable address. A generic HTTP CONNECT proxy is unsupported.
+
+Enforcement requires a compatible CNI. Other additive policies and some node-local traffic can weaken isolation. Verify the effective rules for the agent Pod, including DNS and service address translation.
 
 ## Release controls
 

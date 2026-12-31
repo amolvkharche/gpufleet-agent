@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-const agentVersion = "0.2.2"
+const agentVersion = "0.2.3"
 const window = 5 * time.Minute
 const responseLimit = 2 << 20
 const keyPath = "/var/run/gpufleet/credentials/access-key"
@@ -274,42 +274,81 @@ func send(ctx context.Context, c *http.Client, raw, key string, b batch) error {
 	return errors.New("delivery failed")
 }
 
-func main() {
+func printSummaries(ctx context.Context, c *http.Client, p string, stdout io.Writer) {
+	ticker := time.NewTicker(window)
+	defer ticker.Stop()
+	end := time.Now()
+	for ctx.Err() == nil {
+		// Match the whole-second evaluation time sent to Prometheus.
+		b, err := collect(ctx, c, p, end.UTC().Truncate(time.Second))
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			slog.Warn("collection failed")
+		} else if json.NewEncoder(stdout).Encode(b) != nil {
+			slog.Warn("summary output failed")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case end = <-ticker.C:
+		}
+	}
+}
+
+func run(ctx context.Context, c *http.Client, stdout io.Writer, keyFile string) error {
 	p := os.Getenv("PROMETHEUS_URL")
-	backend := os.Getenv("BACKEND_ENDPOINT")
 	if _, e := endpoint(p, false); e != nil {
-		slog.Error("invalid Prometheus configuration")
-		os.Exit(1)
+		return errors.New("invalid Prometheus configuration")
 	}
+	if raw, ok := os.LookupEnv("DRY_RUN"); ok {
+		dryRun, err := strconv.ParseBool(raw)
+		if err != nil {
+			return errors.New("invalid DRY_RUN configuration")
+		}
+		if dryRun {
+			slog.Info("agent started in dry-run mode", "version", agentVersion)
+			printSummaries(ctx, c, p, stdout)
+			return nil
+		}
+	}
+	backend := os.Getenv("BACKEND_ENDPOINT")
 	if _, e := endpoint(backend, true); e != nil {
-		slog.Error("invalid backend configuration")
-		os.Exit(1)
+		return errors.New("invalid backend configuration")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
 	slog.Info("agent started", "version", agentVersion)
 	for {
 		// Take a completed window after each boundary. Skip missed windows instead of accumulating data.
 		end := time.Now().UTC().Truncate(window).Add(window)
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(time.Until(end)):
 		}
-		key, e := readKey(keyPath)
+		key, e := readKey(keyFile)
 		if e != nil {
 			slog.Warn("access key unavailable or invalid")
 			continue
 		}
-		b, e := collect(ctx, client, p, end)
+		b, e := collect(ctx, c, p, end)
 		if e != nil {
 			slog.Warn("collection failed")
 			continue
 		}
-		if e = send(ctx, client, backend, key, b); e != nil {
+		if e = send(ctx, c, backend, key, b); e != nil {
 			slog.Warn("summary delivery failed", "status", e.Error())
 		} else {
 			slog.Info("summary delivered", "batch_id", b.ID)
 		}
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if err := run(ctx, client, os.Stdout, keyPath); err != nil {
+		slog.Error(err.Error())
+		os.Exit(1)
 	}
 }
