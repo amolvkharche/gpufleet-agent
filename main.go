@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +24,7 @@ import (
 	"time"
 )
 
-const agentVersion = "0.2.3"
+const agentVersion = "0.2.4"
 const window = 5 * time.Minute
 const responseLimit = 2 << 20
 const keyPath = "/var/run/gpufleet/credentials/access-key"
@@ -106,6 +107,26 @@ func readKey(path string) (string, error) {
 	return key, nil
 }
 
+// Transport errors can include the full URL and query. Only emit fixed
+// categories and numeric HTTP status codes, never the underlying error.
+func prometheusFailure(reason string) error {
+	slog.Warn("Prometheus query failed", "reason", reason)
+	return errors.New(reason)
+}
+
+func prometheusIOFailure(err error) error {
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()):
+		return prometheusFailure("timeout")
+	case errors.As(err, &dns):
+		return prometheusFailure("dns_failure")
+	default:
+		return prometheusFailure("connection_failure")
+	}
+}
+
 func query(ctx context.Context, c *http.Client, base, q string, end time.Time) ([]row, error) {
 	u, e := endpoint(base, false)
 	if e != nil {
@@ -120,24 +141,28 @@ func query(ctx context.Context, c *http.Client, base, q string, end time.Time) (
 	}
 	r, e := c.Do(req)
 	if e != nil {
-		return nil, errors.New("metrics connection failed")
+		return nil, prometheusIOFailure(e)
 	}
 	defer r.Body.Close()
 	if r.StatusCode != 200 {
+		slog.Warn("Prometheus query failed", "reason", "http_error", "status", r.StatusCode)
 		return nil, fmt.Errorf("metrics HTTP %d", r.StatusCode)
 	}
 	data, e := io.ReadAll(io.LimitReader(r.Body, responseLimit+1))
-	if e != nil || len(data) > responseLimit {
-		return nil, errors.New("metrics response too large or unreadable")
+	if e != nil {
+		return nil, prometheusIOFailure(e)
+	}
+	if len(data) > responseLimit {
+		return nil, prometheusFailure("invalid_response")
 	}
 	var result queryResponse
-	if json.Unmarshal(data, &result) != nil || result.Status != "success" || result.Data.ResultType != "vector" || len(result.Data.Result) > 2048 {
-		return nil, errors.New("invalid metrics response")
+	if json.Unmarshal(data, &result) != nil || result.Status != "success" || result.Data.ResultType != "vector" || result.Data.Result == nil || len(result.Data.Result) > 2048 {
+		return nil, prometheusFailure("invalid_response")
 	}
 	// A successful HTTP response can still omit entire targets. Never log
 	// server warnings, which can contain arbitrary labels or query details.
 	if result.IsPartial || len(result.Warnings) > 0 {
-		return nil, errors.New("possibly incomplete metrics response")
+		return nil, prometheusFailure("partial_response")
 	}
 	return result.Data.Result, nil
 }
@@ -193,7 +218,15 @@ func resourceName(s string) string {
 
 const gpuSelector = `resource=~"nvidia_com_(gpu(_shared)?|mig_.*)"`
 const allocExpr = `sum by(resource)(max by(node,resource)(kube_node_status_allocatable{` + gpuSelector + `} and (timestamp(kube_node_status_allocatable{` + gpuSelector + `}) > time()-120)))`
-const requestExpr = `sum by(resource)(max by(namespace,pod,uid,container,node,resource)(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""} and (timestamp(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""}) > time()-120)) and on(namespace,pod,uid) (max by(namespace,pod,uid)(kube_pod_status_phase{phase=~"Pending|Running|Unknown"} and (timestamp(kube_pod_status_phase{phase=~"Pending|Running|Unknown"}) > time()-120)) == 1))`
+const activePods = `(max by(namespace,pod,uid)(kube_pod_status_phase{phase=~"Pending|Running|Unknown"} and (timestamp(kube_pod_status_phase{phase=~"Pending|Running|Unknown"}) > time()-120)) == 1)`
+const requestExpr = `sum by(resource)(max by(namespace,pod,uid,container,node,resource)(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""} and (timestamp(kube_pod_container_resource_requests{` + gpuSelector + `,node!=""}) > time()-120)) and on(namespace,pod,uid) ` + activePods + `)`
+
+// Prove the request metric and phase join work on other scheduled containers.
+// Any visible GPU request excluded by freshness or the join makes zero unsafe.
+const otherRequests = `kube_pod_container_resource_requests{resource=~"cpu|memory",node!="",namespace!="",pod!="",uid!="",container!=""}`
+const requestCoverageExpr = `count((` + otherRequests + ` >= 0 < +Inf) and (timestamp(` + otherRequests + `) > time()-120) and on(namespace,pod,uid) ` + activePods + `) unless on() kube_pod_container_resource_requests{` + gpuSelector + `}`
+
+var errNoSamples = errors.New("no resource samples")
 
 func inventory(ctx context.Context, c *http.Client, p, expr string, end time.Time) (map[string]int64, error) {
 	rows, e := query(ctx, c, p, expr, end)
@@ -205,17 +238,40 @@ func inventory(ctx context.Context, c *http.Client, p, expr string, end time.Tim
 		name := resourceName(r.Metric["resource"])
 		v, ok := number(r, end)
 		if name == "" || !ok || v > 1e9 || math.Trunc(v) != v {
-			continue
+			return nil, prometheusFailure("invalid_response")
 		}
 		if _, exists := out[name]; exists {
-			return nil, errors.New("ambiguous resource result")
+			return nil, prometheusFailure("invalid_response")
 		}
 		out[name] = int64(v)
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no resource samples")
+		return nil, errNoSamples
 	}
 	return out, nil
+}
+
+func scheduledRequests(ctx context.Context, c *http.Client, p string, end time.Time, allocatable map[string]int64) (map[string]int64, error) {
+	requests, err := inventory(ctx, c, p, requestExpr, end)
+	if err != errNoSamples || len(allocatable) == 0 {
+		return requests, err
+	}
+	rows, err := query(ctx, c, p, requestCoverageExpr, end)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errNoSamples
+	}
+	count, ok := number(rows[0], end)
+	if len(rows) != 1 || rows[0].Metric == nil || len(rows[0].Metric) != 0 || !ok || count <= 0 || math.Trunc(count) != count {
+		return nil, prometheusFailure("invalid_response")
+	}
+	requests = make(map[string]int64, len(allocatable))
+	for resource := range allocatable {
+		requests[resource] = 0
+	}
+	return requests, nil
 }
 
 func collect(ctx context.Context, c *http.Client, p string, end time.Time) (batch, error) {
@@ -230,7 +286,7 @@ func collect(ctx context.Context, c *http.Client, p string, end time.Time) (batc
 	if e != nil {
 		b.Errors = append(b.Errors, "allocatable_logical_resources")
 	}
-	b.Requested, e = inventory(ctx, c, p, requestExpr, end)
+	b.Requested, e = scheduledRequests(ctx, c, p, end, b.Allocatable)
 	if e != nil {
 		b.Errors = append(b.Errors, "scheduled_container_gpu_requests")
 	}

@@ -1,4 +1,4 @@
-image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.3
+image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.4
 # Print local summaries without a Secret or backend connection.
 dryRun: false
 # Only connected mode uses existingSecret and backend.endpoint.

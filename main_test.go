@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +17,42 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPrometheusErrorLogging(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	for _, tc := range []struct {
+		reason string
+		err    error
+		status int
+		body   string
+	}{
+		{"dns_failure", &net.DNSError{Name: "private-host", Err: "private-query"}, 0, ""},
+		{"connection_failure", errors.New("private-credential"), 0, ""},
+		{"timeout", context.DeadlineExceeded, 0, ""},
+		{"http_error status=403", nil, 403, "private-credential"},
+		{"invalid_response", nil, 200, "private-response"},
+		{"invalid_response", nil, 200, `{"status":"success","data":{"resultType":"vector","result":null}}`},
+		{"partial_response", nil, 200, `{"status":"success","warnings":["private-label"],"data":{"resultType":"vector","result":[]}}`},
+	} {
+		logs.Reset()
+		c := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if tc.err != nil {
+				return nil, tc.err
+			}
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		})}
+		_, err := query(t.Context(), c, "https://private-host/private-path", `private-query{pod="private-label"}`, time.Now())
+		if err == nil || !strings.Contains(logs.String(), "Prometheus query failed") || !strings.Contains(logs.String(), "reason="+tc.reason) {
+			t.Errorf("expected %s, got %q", tc.reason, logs.String())
+		}
+		if strings.Contains(logs.String(), "private-") || strings.Contains(logs.String(), "https://") {
+			t.Error("sensitive data in Prometheus logs")
+		}
+	}
+}
 
 func TestEndpointValidation(t *testing.T) {
 	for _, s := range []string{"http://example.com", "https://u:p@example.com", "https://example.com?key=secret", "https://example.com#fragment", "file:///tmp/x", ""} {
