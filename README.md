@@ -70,9 +70,13 @@ The [payload](docs/api-contract.md) includes `telemetry_coverage` by model. Comp
 
 Coverage cannot reveal devices absent from every query or gaps between scrapes. A UUID shared by several MIG instances or workloads contributes once. Per-Pod exporter series may represent only part of the device load. Avoid using them for billing. A mid-window upgrade may leave only part of the window under the preferred name.
 
+## Container releases
+
+Pushing a new `vMAJOR.MINOR.PATCH` tag runs the [release workflow](.github/workflows/release.yaml). It builds `linux/amd64` and `linux/arm64` images and scans both with Trivy for HIGH and CRITICAL vulnerabilities and secrets. Only after both scans pass does it publish a single multi-platform image to GHCR. For example, `v0.2.2` maps to `ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2`.
+
 ## Local installation
 
-Prerequisites: the customer has a single-cluster Prometheus-compatible query endpoint containing DCGM and kube-state-metrics, a valid TLS ingestion endpoint, a CNI enforcing NetworkPolicy, and an image built/pushed to a customer-accessible registry. The cloud API, hosted Helm repo and published image are not yet available.
+Prerequisites: the customer has a single-cluster Prometheus-compatible query endpoint containing DCGM and kube-state-metrics, a valid TLS ingestion endpoint, and a CNI enforcing NetworkPolicy. The cloud API and hosted Helm repo are not yet available.
 
 Create the namespace and provision the cluster-specific access key through a secure mechanism, e.g. an existing secret manager or a protected file (do not embed it on the command line).
 
@@ -82,10 +86,10 @@ kubectl -n gpufleet-system create secret generic gpufleet-credentials \
   --from-file=access-key=/secure/path/cluster-access-key
 ```
 
-Set the configuration in a local values file. Replace the example URL, IP address and registry, and adjust Prometheus and DNS pod selectors for your CNI and cluster. The example address is documentation-only and cannot reach a real backend.
+Set the configuration in a local values file. If the release is unpublished or your cluster cannot pull the default GHCR image, override `image` with a build in an accessible registry. Replace the example URL and IP address, and adjust Prometheus and DNS pod selectors for your CNI and cluster. The example address is documentation-only and cannot reach a real backend.
 
 ```yaml
-image: YOUR_REGISTRY/gpufleet-agent:0.2.2
+image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2
 existingSecret: gpufleet-credentials
 prometheus:
   url: http://prometheus.monitoring.svc:9090
@@ -109,7 +113,7 @@ The chart denies inbound traffic and permits only explicitly selected DNS and Pr
 
 ### Upgrade from v0.2.0 or v0.2.1
 
-Build and publish the 0.2.2 image to your own registry. Update the image value in your existing customer values and run the Helm upgrade command above. Verify that DCGM series include `UUID` and any strict schema 1 receiver accepts the two new coverage fields. The Secret, NetworkPolicy, RBAC-free configuration and metric units are unchanged.
+Remove the old `image` override to use the chart default or point it to your own 0.2.2 build. Run the Helm upgrade command above. Verify that DCGM series include `UUID` and any strict schema 1 receiver accepts the two new coverage fields. The Secret, NetworkPolicy, RBAC-free configuration and metric units are unchanged.
 
 ### Upgrade from v0.1.0
 
