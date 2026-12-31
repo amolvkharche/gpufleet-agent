@@ -17,13 +17,13 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
+const agentVersion = "0.2.2"
 const window = 5 * time.Minute
 const responseLimit = 2 << 20
 const keyPath = "/var/run/gpufleet/credentials/access-key"
@@ -34,22 +34,26 @@ type summary struct {
 	Value  float64 `json:"value"`
 }
 type batch struct {
-	Schema      string           `json:"schema_version"`
-	ID          string           `json:"batch_id"`
-	Start       time.Time        `json:"window_start"`
-	End         time.Time        `json:"window_end"`
-	Metrics     []summary        `json:"metrics"`
-	Requested   map[string]int64 `json:"scheduled_container_gpu_requests,omitempty"`
-	Allocatable map[string]int64 `json:"allocatable_logical_resources,omitempty"`
-	Errors      []string         `json:"unavailable_sources,omitempty"`
+	Schema              string                   `json:"schema_version"`
+	ID                  string                   `json:"batch_id"`
+	Start               time.Time                `json:"window_start"`
+	End                 time.Time                `json:"window_end"`
+	Metrics             []summary                `json:"metrics"`
+	Coverage            map[string]modelCoverage `json:"telemetry_coverage"`
+	TelemetryIncomplete bool                     `json:"telemetry_incomplete"`
+	Requested           map[string]int64         `json:"scheduled_container_gpu_requests,omitempty"`
+	Allocatable         map[string]int64         `json:"allocatable_logical_resources,omitempty"`
+	Errors              []string                 `json:"unavailable_sources,omitempty"`
 }
 type row struct {
 	Metric map[string]string
 	Value  []json.RawMessage
 }
 type queryResponse struct {
-	Status string
-	Data   struct {
+	Status    string
+	Warnings  []string
+	IsPartial bool `json:"isPartial"`
+	Data      struct {
 		ResultType string `json:"resultType"`
 		Result     []row
 	}
@@ -129,6 +133,11 @@ func query(ctx context.Context, c *http.Client, base, q string, end time.Time) (
 	var result queryResponse
 	if json.Unmarshal(data, &result) != nil || result.Status != "success" || result.Data.ResultType != "vector" || len(result.Data.Result) > 2048 {
 		return nil, errors.New("invalid metrics response")
+	}
+	// A successful HTTP response can still omit entire targets. Never log
+	// server warnings, which can contain arbitrary labels or query details.
+	if result.IsPartial || len(result.Warnings) > 0 {
+		return nil, errors.New("possibly incomplete metrics response")
 	}
 	return result.Data.Result, nil
 }
@@ -215,44 +224,7 @@ func collect(ctx context.Context, c *http.Client, p string, end time.Time) (batc
 		return batch{}, e
 	}
 	b := batch{Schema: "1", ID: hex.EncodeToString(id), Start: end.Add(-window), End: end, Metrics: []summary{}}
-	for _, q := range queries {
-		rows, e := query(ctx, c, p, q.expr, end)
-		if e != nil {
-			b.Errors = append(b.Errors, q.name)
-			continue
-		}
-		// Do not merge distinct model variants into an unweighted mean.
-		seen := map[string]int{}
-		for _, r := range rows {
-			seen[modelName(r.Metric["modelName"])]++
-		}
-		good := 0
-		for _, r := range rows {
-			m := modelName(r.Metric["modelName"])
-			v, ok := number(r, end)
-			if !ok || v > q.max || seen[m] != 1 {
-				continue
-			}
-			b.Metrics = append(b.Metrics, summary{Model: m, Metric: q.name, Value: v})
-			good++
-		}
-		if good == 0 || good < len(rows) {
-			b.Errors = append(b.Errors, q.name)
-		}
-	}
-	// Flag a partial model response as incomplete without inventing a zero.
-	// Models absent from every DCGM query cannot be inferred from KSM.
-	models := map[string]bool{}
-	received := map[string]int{}
-	for _, m := range b.Metrics {
-		models[m.Model] = true
-		received[m.Metric]++
-	}
-	for _, q := range queries {
-		if received[q.name] < len(models) && !slices.Contains(b.Errors, q.name) {
-			b.Errors = append(b.Errors, q.name)
-		}
-	}
+	collectDCGM(ctx, c, p, end, &b)
 	var e error
 	b.Allocatable, e = inventory(ctx, c, p, allocExpr, end)
 	if e != nil {
@@ -315,6 +287,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	slog.Info("agent started", "version", agentVersion)
 	for {
 		// Take a completed window after each boundary. Skip missed windows instead of accumulating data.
 		end := time.Now().UTC().Truncate(window).Add(window)

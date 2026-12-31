@@ -1,21 +1,19 @@
-# v0.2.1 validation, 30 December 2026
-
-The checked release files for DCGM Exporter 4.8.4, 4.9.0 and 4.10.0 use the counter names listed in the README. The tests use simulated telemetry.
+# v0.2.2 local validation, 30 December 2026
 
 | Check | Observed result |
 |---|---|
-| Go 1.27.5 race tests | 13 top-level tests passed, including six PromQL fixture subtests |
-| promtool 3.5.0 | Current and legacy names, mixed devices, overlap, real zero, stale or missing samples, invalid readings and fallback passed |
-| Prometheus 3.5.0 on loopback | A temporary server scraped the simulated exporters and evaluated all seven production queries through the Go collector |
-| Go vet and static builds | Passed for vet and both Linux amd64 and arm64 builds |
-| Helm 3.19.5 | Chart lint, rendering, security assertions and negative configuration tests passed |
-| govulncheck 1.11.0 | No known vulnerabilities reported |
-| Trivy 0.77.0 | No misconfigurations reported for the rendered Kubernetes manifests. Repository secret scan reported no findings |
+| Go 1.27.5 | Standard and race suites passed. The race run with the integration tag passed all 16 top-level tests and seven PromQL subtests with no skips. |
+| promtool 3.5.0 | Passed both naming schemes, mixed exporters, conflicting and duplicate readings, unit conversions, measured zero, stale and invalid data, fallback and peaks. |
+| Prometheus 3.5.0 on loopback | Scraped simulated telemetry and evaluated all seven production queries through the collector. |
+| Go vet and static builds | Vet passed with and without the integration tag. Linux amd64 and arm64 builds passed with CGO disabled. |
+| Helm 4.2.3 | Chart lint passed with an optional icon recommendation. Rendering, security assertions and negative configuration tests passed. |
 
 ## Integration observations
 
-The local Prometheus test included H100 ratio 0.96 alongside a conflicting legacy value on the same series. The upload summary retained 96% for mean and peak. It converted 1,073,741,824 bytes to 1,024 MiB, retained 275 W and 70 °C, and kept an actual legacy A100 zero. The A100 memory reading was absent and the metric flagged as partially unavailable. The collector also returned one scheduled request and two allocatable logical resources. No private UUID was present in the summary.
+Two series reported a utilization ratio of 0.96 for the same H100. A legacy exporter also reported 6% for that UUID. Another H100 reported 40%. The mean was 68% and the peak was 96%. One of the two reported memory, power and temperature. The agent retained 1,024 MiB, 275 W and 70 °C and flagged those metrics as incomplete.
 
-## Boundaries
+The A100 reported a genuine zero for utilization and no other metrics. Its utilization summaries were zero and its other summaries were absent. The payload contained one scheduled request, three allocatable logical resources and no fixture UUIDs.
 
-No live customer cluster, GPU hardware, NVIDIA exporter process, CNI enforcement, container image build or image scan was tested. No GitHub Actions run, publication or SaaS ingestion occurred. Hardware and customer-specific relabeling, partial scrapes and mixed-version deployment transitions still need verification. The 120-second sample freshness threshold assumes a shorter scrape interval. Query results cannot reveal devices missing from every source. Review the README before using the summaries.
+## Limits
+
+These tests used simulated exporters. They did not exercise GPU hardware, a customer cluster, real MIG or time-sharing configurations, CNI enforcement or a SaaS receiver. The per-device query size and Prometheus load need measurement on large fleets. No container build, image scan, vulnerability scan, publication or hosted CI run was performed for this validation.

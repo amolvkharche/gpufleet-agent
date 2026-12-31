@@ -1,4 +1,4 @@
-# gpufleet-agent v0.2.1
+# gpufleet-agent v0.2.2
 
 Open-source, privacy-first GPU FinOps agent for **gpufleet.cloud**. A single Go Deployment queries existing Prometheus, DCGM Exporter and kube-state-metrics. Five-minute model-level metrics and logical GPU request/capacity summaries go to a configurable HTTPS API. Raw time series remain in the customer environment.
 
@@ -49,7 +49,7 @@ A service existing does not prove Prometheus scrapes its targets. Check Targets 
 
 The same chart works with legacy counters and the [4.9+ defaults](https://github.com/NVIDIA/dcgm-exporter/releases/tag/4.9.0). Prometheus handles conversion per series before grouping by model. No exporter version setting or additional monitoring stack is needed if the existing endpoint already serves these series.
 
-| Summary unit | 4.9 and 4.10 counter | Conversion | Legacy counter |
+| Summary unit | 4.9+ default counter | Conversion | Legacy counter |
 |---|---|---|---|
 | Mean and peak GPU utilization, % | `DCGM_FI_DEV_GPU_UTIL_RATIO` | Multiply by 100 | `DCGM_FI_DEV_GPU_UTIL` |
 | Mean memory used, MiB | `DCGM_FI_DEV_FB_USED_BYTES` | Divide by 1,048,576 | `DCGM_FI_DEV_FB_USED` |
@@ -58,9 +58,17 @@ The same chart works with legacy counters and the [4.9+ defaults](https://github
 
 A ratio of 0.96 produces 96%. A legacy value of 1 remains 1%. A reading of 1,073,741,824 bytes produces 1,024 MiB. A measured zero remains zero. An empty response produces no reading. Treat absent model/metric pairs as unknown in the dashboard and exclude them from idle or savings calculations.
 
-Each query prefers a valid current-name series, with the legacy series as fallback. Matching ignores the renamed driver-version labels. All other labels must match for de-duplication. Different scrape targets or changed workload labels can produce separate series. The selection applies to the entire five-minute window, so an in-window upgrade can leave partial coverage. If a restricted Prometheus proxy uses a query allowlist, update it to match the fixed expressions in `dcgm.go`.
+### Device identity and coverage
 
-DCGM and Kubernetes snapshots require source samples less than 120 seconds old. Use a shorter scrape interval, such as 30 seconds. Check that the Prometheus endpoint serves device-level telemetry and preserves `modelName`. NVIDIA per-Pod sums can exceed 100%. The agent filters out-of-range series summaries and cannot distinguish all per-Pod series from physical devices. Do not use these results for per-Pod billing.
+Preserve the DCGM `UUID` and `modelName` labels through scraping and relabeling. Use device-level series from a single cluster. The agent skips rows without a usable UUID and flags the metric. If a restricted proxy uses a query allowlist, update it for the five expressions in [dcgm.go](dcgm.go).
+
+1. Prometheus checks each series over five minutes. It rejects invalid ranges and requires a source sample less than 120 seconds old. Use a shorter scrape interval, such as 30 seconds.
+2. For each UUID and metric, a valid modern series wins over legacy, even at zero. When exporters disagree within the selected format, the highest valid window summary wins. This deterministic choice can bias results upward. Differences in scrape, driver or workload labels do not increase a device’s weight.
+3. The agent groups UUIDs by normalized model family. Each reporting UUID contributes once to a mean. Peaks use the highest reading. For example, two exporters reporting 96% for one H100 and a second H100 at 40% produce a 68% mean and a 96% peak. Only aggregate values and counts leave the cluster.
+
+The [payload](docs/api-contract.md) includes `telemetry_coverage` by model. Compare each metric's `reporting_devices` count with `observed_devices`, the distinct UUIDs seen across all five DCGM results. If one of two H100s reports memory, its value is retained with coverage of 1/2. If neither reports, coverage is 0/2 and the memory summary is absent. Check `telemetry_incomplete` and `unavailable_sources` before using partial results.
+
+Coverage cannot reveal devices absent from every query or gaps between scrapes. A UUID shared by several MIG instances or workloads contributes once. Per-Pod exporter series may represent only part of the device load. Avoid using them for billing. A mid-window upgrade may leave only part of the window under the preferred name.
 
 ## Local installation
 
@@ -77,7 +85,7 @@ kubectl -n gpufleet-system create secret generic gpufleet-credentials \
 Set the configuration in a local values file. Replace the example URL, IP address and registry, and adjust Prometheus and DNS pod selectors for your CNI and cluster. The example address is documentation-only and cannot reach a real backend.
 
 ```yaml
-image: YOUR_REGISTRY/gpufleet-agent:0.2.1
+image: YOUR_REGISTRY/gpufleet-agent:0.2.2
 existingSecret: gpufleet-credentials
 prometheus:
   url: http://prometheus.monitoring.svc:9090
@@ -99,9 +107,9 @@ The agent reads the key again each window; Kubernetes volume update propagation 
 
 The chart denies inbound traffic and permits only explicitly selected DNS and Prometheus pods/ports and configured backend CIDRs/port. NodeLocal DNS, service IP translation and external Prometheus may require additional explicit CIDRs/port changes. Do not disable the policy unless equivalent customer-owned restrictions are enforced. TLS is enforced for ingestion; the metrics endpoint may use HTTP within a trusted network, or HTTPS with a certificate trusted by the image.
 
-### Upgrade from v0.2.0
+### Upgrade from v0.2.0 or v0.2.1
 
-Build and publish the 0.2.1 image to your own registry. Update the image value in your existing customer values and run the Helm upgrade command above. The Secret, NetworkPolicy, RBAC-free configuration and schema 1 units are unchanged.
+Build and publish the 0.2.2 image to your own registry. Update the image value in your existing customer values and run the Helm upgrade command above. Verify that DCGM series include `UUID` and any strict schema 1 receiver accepts the two new coverage fields. The Secret, NetworkPolicy, RBAC-free configuration and metric units are unchanged.
 
 ### Upgrade from v0.1.0
 
@@ -109,9 +117,10 @@ Use Helm upgrade with the new chart, values and image. The original Deployment s
 
 ## Data and limitations
 
-- Logical resource inventory and scheduled regular-container requests are snapshots from kube-state-metrics. MIG and time-sliced resources are never treated as physical GPU counts. Actual allocations, physical counts, DRA, init containers, per-workload data, exact idle duration and cost calculations are not implemented.
-- The model list is intentionally normalized by family. Model variants and all arbitrary label values are excluded or mapped to unknown. When multiple series collapse to the same model family, the ambiguous metric is omitted. Exporter duplication, MIG metric semantics, label variants and mixed models require real-cluster validation.
-- Instant Kubernetes metric samples older than 120 seconds are filtered. DCGM aggregation uses available samples within the five-minute window; complete sample coverage is not verified. Missing or invalid results are flagged, never converted to zero. Empty request results may mean zero requests or missing data, so they remain unknown.
+- Logical resource inventory and scheduled regular-container requests are snapshots from kube-state-metrics. MIG and time-sliced resources are never treated as physical GPU counts. Actual allocations, independent physical inventory, DRA, init containers, per-workload data, exact idle duration and cost calculations are not implemented.
+- Model variants with the same family are combined. Unrecognized families become `unknown`. A UUID with conflicting normalized models counts once under `unknown`, with all readings withheld.
+- The agent rejects query responses with warnings or a partial-result flag. Each response is limited to 2 MiB and 2,048 rows. DCGM rows are now per UUID and raw model, so large fleets can reach this limit sooner.
+- Kubernetes snapshots also require samples less than 120 seconds old. Empty request results can mean zero requests or missing data, so they remain unknown.
 - The agent drops failed batches after at most three delivery attempts (401/403 are not retried within the batch). It checks credentials again at the next window. No persistent queue or backfill.
 - Resource requests/limits are targets only. The code bounds response sizes and uses sequential requests, but large deployments need memory and load measurements.
 - This version has no health listener or probes to minimize network surface. Process failure is restarted by Kubernetes. Production readiness requires real-cluster testing, CI scans, a signed image and an independent review.
@@ -127,7 +136,7 @@ go vet ./...
 go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 govulncheck ./...
 bash tests/chart-security.sh
-docker build -t gpufleet-agent:0.2.1 .
+docker build -t gpufleet-agent:0.2.2 .
 ```
 
 Apache 2.0 licensed. No external Go runtime dependencies.
