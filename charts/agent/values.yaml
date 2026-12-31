@@ -1,4 +1,4 @@
-image: gpufleet-agent:0.2.2
+image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2
 existingSecret: gpufleet-credentials
 prometheus:
   url: ""
