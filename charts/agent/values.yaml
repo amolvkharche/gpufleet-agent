@@ -1,11 +1,15 @@
-image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.2
+image: ghcr.io/gpufleet-cloud/gpufleet-agent:0.2.3
+# Print local summaries without a Secret or backend connection.
+dryRun: false
+# Only connected mode uses existingSecret and backend.endpoint.
 existingSecret: gpufleet-credentials
 prometheus:
   url: ""
 backend:
   endpoint: ""
 networkPolicy:
-  enabled: true
+  # Set true explicitly to retain the pre-0.2.3 network restrictions.
+  enabled: false
   dns:
     namespace: kube-system
     podLabels:
@@ -20,7 +24,8 @@ networkPolicy:
     # Optional additional approved monitoring endpoint addresses.
     cidrs: []
   backend:
-    # REQUIRED: approved ingestion endpoint or egress proxy CIDRs.
+    # Required only for connected mode with NetworkPolicy enabled.
+    # Approved ingestion endpoint or egress gateway CIDRs.
     # Use /32 or /128 when possible; do not use a broad Internet range.
     cidrs: []
     port: 443

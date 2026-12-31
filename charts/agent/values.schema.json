@@ -3,9 +3,8 @@
   "type": "object",
   "required": [
     "image",
-    "existingSecret",
+    "dryRun",
     "prometheus",
-    "backend",
     "networkPolicy"
   ],
   "properties": {
@@ -13,12 +12,16 @@
       "type": "string",
       "minLength": 1
     },
+    "dryRun": {
+      "type": "boolean",
+      "default": false
+    },
     "existingSecret": {
-      "type": "string",
-      "minLength": 1
+      "type": "string"
     },
     "prometheus": {
       "type": "object",
+      "required": ["url"],
       "properties": {
         "url": {
           "type": "string"
@@ -38,12 +41,12 @@
       "required": [
         "enabled",
         "dns",
-        "prometheus",
-        "backend"
+        "prometheus"
       ],
       "properties": {
         "enabled": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "dns": {
           "type": "object",
@@ -109,10 +112,6 @@
         },
         "backend": {
           "type": "object",
-          "required": [
-            "cidrs",
-            "port"
-          ],
           "properties": {
             "cidrs": {
               "type": "array",
@@ -125,6 +124,38 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 65535
+            }
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": { "dryRun": { "const": false } }
+  },
+  "then": {
+    "required": ["existingSecret", "backend"],
+    "properties": {
+      "existingSecret": { "minLength": 1 },
+      "backend": {
+        "required": ["endpoint"],
+        "properties": {
+          "endpoint": {
+            "description": "Supply an HTTPS endpoint for connected mode. The template rejects the empty placeholder at install time.",
+            "pattern": "^($|https://.+)"
+          }
+        }
+      },
+      "networkPolicy": {
+        "if": {
+          "properties": { "enabled": { "const": true } }
+        },
+        "then": {
+          "required": ["backend"],
+          "properties": {
+            "backend": {
+              "required": ["cidrs", "port"],
+              "properties": { "cidrs": { "minItems": 1 } }
             }
           }
         }

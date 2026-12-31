@@ -1,6 +1,8 @@
 # Proposed ingestion API (schema 1)
 
-The agent POSTs JSON to the configured HTTPS endpoint with a cluster-specific bearer token in the Authorization header. The receiver derives the tenant and cluster from the credential, validates the payload and deduplicates batch IDs per authenticated cluster. The key never appears in JSON. The agent checks the HTTP status and ignores the response body.
+In connected mode the agent POSTs JSON to the configured HTTPS endpoint with a cluster-specific bearer token in the Authorization header. The receiver derives the tenant and cluster from the credential, validates the payload and deduplicates batch IDs per authenticated cluster. The key never appears in JSON. The agent checks the HTTP status and ignores the response body.
+
+Dry-run mode writes the same JSON object as one line on stdout and skips delivery. Its first five-minute window ends at startup. Connected windows end on five-minute UTC boundaries.
 
 ## Example with partial coverage
 
