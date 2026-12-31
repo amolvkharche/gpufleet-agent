@@ -83,7 +83,7 @@ func TestCollectionPrivacy(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(b.Metrics) != len(queries) || b.Allocatable["nvidia.com/gpu"] != 2 || b.Requested["nvidia.com/gpu"] != 2 {
+	if b.TelemetryIncomplete || b.Coverage["H100"].Observed != 1 || len(b.Metrics) != len(queries) || b.Allocatable["nvidia.com/gpu"] != 2 || b.Requested["nvidia.com/gpu"] != 2 {
 		t.Fatalf("unexpected batch %+v", b)
 	}
 	data, _ := json.Marshal(b)
@@ -93,11 +93,17 @@ func TestCollectionPrivacy(t *testing.T) {
 }
 func TestMissingAndStale(t *testing.T) {
 	end := time.Unix(1800, 0).UTC()
-	for _, payload := range []string{`{"status":"success","data":{"resultType":"vector","result":[]}}`, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"modelName":"H100"},"value":[100,"42"]}]}}`, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"modelName":"H100"},"value":[1800,"NaN"]}]}}`} {
+	for _, payload := range []string{
+		`{"status":"success","data":{"resultType":"vector","result":[]}}`,
+		`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"modelName":"H100","UUID":"a"},"value":[100,"42"]}]}}`,
+		`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"modelName":"H100","UUID":"a"},"value":[1800,"NaN"]}]}}`,
+		`{"status":"success","warnings":["partial"],"data":{"resultType":"vector","result":[{"metric":{"modelName":"H100","UUID":"a"},"value":[1800,"0"]}]}}`,
+		`{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"metric":{"modelName":"H100","UUID":"a"},"value":[1800,"0"]}]}}`,
+	} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(payload)) }))
 		b, e := collect(context.Background(), newClient(), s.URL, end)
 		s.Close()
-		if e != nil || len(b.Metrics) != 0 || len(b.Errors) != len(queries)+2 || b.Allocatable != nil {
+		if e != nil || !b.TelemetryIncomplete || len(b.Metrics) != 0 || len(b.Errors) != len(queries)+2 || b.Allocatable != nil {
 			t.Fatal("missing data reported as available")
 		}
 	}

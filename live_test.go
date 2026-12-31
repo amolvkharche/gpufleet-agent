@@ -21,14 +21,16 @@ func TestLivePrometheus(t *testing.T) {
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprint(w, `DCGM_FI_DEV_GPU_UTIL_RATIO{UUID="anon1",modelName="NVIDIA H100"} 0.96
-DCGM_FI_DEV_GPU_UTIL{UUID="anon1",modelName="NVIDIA H100"} 6
+DCGM_FI_DEV_GPU_UTIL_RATIO{UUID="anon1",modelName="NVIDIA H100",exporter="duplicate"} 0.96
+DCGM_FI_DEV_GPU_UTIL{UUID="anon1",modelName="NVIDIA H100",exporter="legacy"} 6
+DCGM_FI_DEV_GPU_UTIL{UUID="anon3",modelName="H100"} 40
 DCGM_FI_DEV_FB_USED_BYTES{UUID="anon1",modelName="NVIDIA H100"} 1073741824
 DCGM_FI_DEV_BOARD_POWER_WATTS{UUID="anon1",modelName="NVIDIA H100"} 275
 DCGM_FI_DEV_GPU_TEMP_CELSIUS{UUID="anon1",modelName="NVIDIA H100"} 70
 DCGM_FI_DEV_GPU_UTIL{UUID="anon2",modelName="NVIDIA A100"} 0
 kube_pod_container_resource_requests{node="n",pod="p",container="c",uid="u",namespace="test",resource="nvidia_com_gpu"} 1
 kube_pod_status_phase{pod="p",uid="u",namespace="test",phase="Running"} 1
-kube_node_status_allocatable{node="n",resource="nvidia_com_gpu"} 2
+kube_node_status_allocatable{node="n",resource="nvidia_com_gpu"} 3
 `)
 	}))
 	defer fixture.Close()
@@ -62,7 +64,26 @@ kube_node_status_allocatable{node="n",resource="nvidia_com_gpu"} 2
 		}
 		buf, _ := json.Marshal(b)
 		t.Log(string(buf))
-		if len(b.Metrics) != 7 || !slices.Contains(b.Metrics, summary{"H100", "gpu_util_mean_percent", 96}) || !slices.Contains(b.Metrics, summary{"A100", "gpu_util_mean_percent", 0}) || !slices.Contains(b.Metrics, summary{"H100", "memory_used_mean_mib", 1024}) || b.Allocatable["nvidia.com/gpu"] != 2 || b.Requested["nvidia.com/gpu"] != 1 || !slices.Contains(b.Errors, "memory_used_mean_mib") || strings.Contains(string(buf), "anon") {
+		want := []summary{
+			{"H100", "gpu_util_mean_percent", 68},
+			{"H100", "gpu_util_max_percent", 96},
+			{"H100", "memory_used_mean_mib", 1024},
+			{"H100", "power_mean_watts", 275},
+			{"H100", "temperature_max_celsius", 70},
+			{"A100", "gpu_util_mean_percent", 0},
+			{"A100", "gpu_util_max_percent", 0},
+		}
+		for _, m := range want {
+			if !slices.Contains(b.Metrics, m) {
+				t.Errorf("missing summary %+v", m)
+			}
+		}
+		h := b.Coverage["H100"]
+		if len(b.Metrics) != len(want) || !b.TelemetryIncomplete || h.Observed != 2 ||
+			h.Reporting["gpu_util_mean_percent"] != 2 || h.Reporting["memory_used_mean_mib"] != 1 ||
+			b.Allocatable["nvidia.com/gpu"] != 3 || b.Requested["nvidia.com/gpu"] != 1 ||
+			!slices.Equal(b.Errors, []string{"memory_used_mean_mib", "power_mean_watts", "temperature_max_celsius"}) ||
+			strings.Contains(string(buf), "anon") {
 			t.Fatal("live result mismatch")
 		}
 		return
